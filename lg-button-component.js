@@ -62,7 +62,7 @@ buttonTemplate.innerHTML = `
         <!-- svg lives here but is invisible (0x0), its filter gets applied via backdrop-filter url() -->
         <svg class="glass-filter-svg" id="glassFilterSvg">
             <defs>
-                <filter id="liquidGlassFilter" x="-15%" y="-15%" width="130%" height="130%" color-interpolation-filters="sRGB">
+                <filter id="liquidGlassFilter" x="0" y="0" width="100%" height="100%" color-interpolation-filters="sRGB">
                     <feGaussianBlur id="filterBlur" in="SourceGraphic" stdDeviation="0.5" result="blurred"/>
                     <feImage id="displacementImage" href="" x="0" y="0" width="200" height="80" result="displacement_map" preserveAspectRatio="none"/>
                     <feDisplacementMap id="displacementMap" in="blurred" in2="displacement_map" scale="50" xChannelSelector="R" yChannelSelector="G" result="displaced"/>
@@ -163,6 +163,8 @@ class LiquidButton extends HTMLElement {
     this.springs = {};
     this.animationFrameId = null;
     this.boundResizeHandler = null;
+    this.interactionsInitialized = false;
+    this.profile = { start: 0, frames: 0, maxFrameGap: 0, specularMs: 0, specularUpdates: 0 };
     // debounced so we dont spam reinit on every resize pixel
     this.debouncedResize = debounce(() => {
       if (this.CONFIG.isInitialized) {
@@ -422,8 +424,6 @@ class LiquidButton extends HTMLElement {
       shadowAlpha: new Spring(0.15, 500, 40),
       // boosts refraction distortion on press
       refractionBoost: new Spring(0.8, 100, 5),
-      // rotates the specular highlight around the edge on hover/press
-      specularAngle: new Spring(Math.PI / 3, 300, 30),
     };
     const tint = this.getAttribute("tint");
     this.glassButton.style.setProperty("--glass-tint", tint || "transparent");
@@ -432,8 +432,11 @@ class LiquidButton extends HTMLElement {
     if (!this.glassButton.classList.contains("fallback-blur")) {
       this.updateFilter(false);
     }
-    this.initHover();
-    this.initPress();
+    if (!this.interactionsInitialized) {
+      this.initHover();
+      this.initPress();
+      this.interactionsInitialized = true;
+    }
 
     this.startAnimationLoop();
   }
@@ -461,9 +464,24 @@ class LiquidButton extends HTMLElement {
 
   // full filter rebuild, runs the refraction pipeline and pushes results into the svg filter
   updateFilter(updateScale = true) {
+    const profileStart = performance.now();
     const surfaceFn = SurfaceEquations[this.CONFIG.surfaceType];
+    const mapScale = Math.min(
+      1,
+      512 / Math.max(this.CONFIG.objectWidth, this.CONFIG.objectHeight),
+    );
+    const mapWidth = Math.max(1, Math.round(this.CONFIG.objectWidth * mapScale));
+    const mapHeight = Math.max(1, Math.round(this.CONFIG.objectHeight * mapScale));
+    const mapRadius = this.CONFIG.radius * mapScale;
+    const mapBezelWidth = this.CONFIG.bezelWidth * mapScale;
+    this.CONFIG.mapScale = mapScale;
+    this.CONFIG.mapWidth = mapWidth;
+    this.CONFIG.mapHeight = mapHeight;
+    this.CONFIG.mapRadius = mapRadius;
+    this.CONFIG.mapBezelWidth = mapBezelWidth;
 
     // compute 1d refraction profile along the bezel edge
+    const displacement1DStart = performance.now();
     const precomputed = this.calculateDisplacementMap1D(
       this.CONFIG.glassThickness,
       this.CONFIG.bezelWidth,
@@ -472,29 +490,38 @@ class LiquidButton extends HTMLElement {
     );
 
     this.CONFIG.maximumDisplacement = Math.max(...precomputed.map(Math.abs));
+    const displacement1DTime = performance.now() - displacement1DStart;
 
     // project that 1d profile onto a 2d imagedata (handles corners/squircle shape)
+    const displacement2DStart = performance.now();
     const displacementData = this.calculateDisplacementMap2D(
-      this.CONFIG.objectWidth,
-      this.CONFIG.objectHeight,
-      this.CONFIG.objectWidth,
-      this.CONFIG.objectHeight,
-      this.CONFIG.radius,
-      this.CONFIG.bezelWidth,
+      mapWidth,
+      mapHeight,
+      mapWidth,
+      mapHeight,
+      mapRadius,
+      mapBezelWidth,
       this.CONFIG.maximumDisplacement || 1,
       precomputed,
     );
+    const displacement2DTime = performance.now() - displacement2DStart;
 
     // generate the rim specular highlight
+    const specularStart = performance.now();
     const specularData = this.calculateSpecularHighlight(
-      this.CONFIG.objectWidth,
-      this.CONFIG.objectHeight,
-      this.CONFIG.radius,
-      this.CONFIG.bezelWidth,
+      mapWidth,
+      mapHeight,
+      mapRadius,
+      mapBezelWidth,
+      Math.PI / 3,
+      mapScale,
     );
+    const specularTime = performance.now() - specularStart;
 
+    const encodeStart = performance.now();
     const displacementUrl = this.imageDataToDataURL(displacementData);
     const specularUrl = this.imageDataToDataURL(specularData);
+    const encodeTime = performance.now() - encodeStart;
 
     // push the generated maps into the svg filter as data urls
     this.shadowRoot
@@ -519,11 +546,27 @@ class LiquidButton extends HTMLElement {
     this.shadowRoot
       .getElementById("filterBlur")
       .setAttribute("stdDeviation", this.CONFIG.blur);
+
+    console.log("[liquid-btn filter profile]", {
+      element: this.id || this.textContent.trim() || "(unnamed)",
+      elementSize: `${this.CONFIG.objectWidth}x${this.CONFIG.objectHeight}`,
+      mapSize: `${mapWidth}x${mapHeight}`,
+      displacement1D: `${displacement1DTime.toFixed(2)}ms`,
+      displacement2D: `${displacement2DTime.toFixed(2)}ms`,
+      specular: `${specularTime.toFixed(2)}ms`,
+      pngEncode: `${encodeTime.toFixed(2)}ms`,
+      total: `${(performance.now() - profileStart).toFixed(2)}ms`,
+    });
   }
 
   // main animation loop, drives spring physics and applies state to the DOM
   animationLoop(timestamp) {
     if (!this._lastTimestamp) this._lastTimestamp = timestamp;
+
+    if (!this.profile.start) this.profile.start = timestamp;
+    const frameGap = timestamp - this._lastTimestamp;
+    this.profile.frames++;
+    this.profile.maxFrameGap = Math.max(this.profile.maxFrameGap, frameGap);
 
     // "fixed" timing uses a constant dt, useful for deterministic testing
     const useFixedTiming = this.getAttribute("spring-timing") === "fixed";
@@ -539,21 +582,18 @@ class LiquidButton extends HTMLElement {
       this.springs.shadowBlur.setTarget(16);
       this.springs.shadowAlpha.setTarget(0.25);
       this.springs.refractionBoost.setTarget(1.5);
-      this.springs.specularAngle.setTarget((-Math.PI * 4) / 3);
     } else if (this.CONFIG.isHovering) {
       this.springs.scale.setTarget(1.05);
       this.springs.shadowOffsetY.setTarget(16);
       this.springs.shadowBlur.setTarget(24);
       this.springs.shadowAlpha.setTarget(0.22);
       this.springs.refractionBoost.setTarget(1.0);
-      this.springs.specularAngle.setTarget(-Math.PI / 3);
     } else {
       this.springs.scale.setTarget(1);
       this.springs.shadowOffsetY.setTarget(4);
       this.springs.shadowBlur.setTarget(12);
       this.springs.shadowAlpha.setTarget(0.15);
       this.springs.refractionBoost.setTarget(0.8);
-      this.springs.specularAngle.setTarget(Math.PI / 3);
     }
 
     // sub-step the spring integration for stability at high stiffness values
@@ -572,12 +612,6 @@ class LiquidButton extends HTMLElement {
     const shadowBlur = this.springs.shadowBlur.value;
     const shadowAlpha = this.springs.shadowAlpha.value;
     const refractionBoost = this.springs.refractionBoost.value;
-    const specularAngleRaw = this.springs.specularAngle.value;
-
-    // normalize specular angle to [-pi, pi] to keep it from spinning off to infinity
-    let specularAngle = specularAngleRaw % (Math.PI * 2);
-    if (specularAngle > Math.PI) specularAngle -= Math.PI * 2;
-    if (specularAngle < -Math.PI) specularAngle += Math.PI * 2;
 
     // skip dom writes if values havent actually changed, saves paint calls
     const roundedScale = Math.round(scale * 10000) / 10000;
@@ -610,34 +644,22 @@ class LiquidButton extends HTMLElement {
         this._lastFilterScale = newFilterScale;
       }
 
-      // regenerate the specular highlight image only when angle changes meaningfully
-      const angleDiff = Math.abs(
-        specularAngle - (this._lastSpecularAngle ?? Math.PI / 3),
-      );
-      if (angleDiff > 0.08) {
-        const specularData = this.calculateSpecularHighlight(
-          this.CONFIG.objectWidth,
-          this.CONFIG.objectHeight,
-          this.CONFIG.radius,
-          this.CONFIG.bezelWidth,
-          specularAngle,
-        );
-        const specularUrl = this.imageDataToDataURL(specularData);
-        this.shadowRoot
-          .getElementById("specularImage")
-          .setAttribute("href", specularUrl);
-        this._lastSpecularAngle = specularAngle;
-      }
+      // Keep the pre-rendered specular map static while animating. Re-encoding a
+      // bitmap here can block the main thread for an entire interaction frame.
+    }
+
+    if (timestamp - this.profile.start >= 1000) {
+      console.log("[liquid-btn animation profile]", {
+        element: this.id || this.textContent.trim() || "(unnamed)",
+        frames: this.profile.frames,
+        maxFrameGap: `${this.profile.maxFrameGap.toFixed(2)}ms`,
+        specularUpdates: this.profile.specularUpdates,
+        specularWork: `${this.profile.specularMs.toFixed(2)}ms`,
+      });
+      this.profile = { start: timestamp, frames: 0, maxFrameGap: 0, specularMs: 0, specularUpdates: 0 };
     }
 
     const allSettled = Object.values(this.springs).every((s) => s.isSettled());
-
-    // clamp specular angle once settled to prevent accumulated float drift
-    if (allSettled && this.springs.specularAngle.value > Math.PI * 2) {
-      const normalized = this.springs.specularAngle.value % (Math.PI * 2);
-      this.springs.specularAngle.value = normalized;
-      this.springs.specularAngle.target = normalized;
-    }
 
     // self-terminate the loop when all springs have settled, restarts on next interaction
     if (!allSettled) {
@@ -654,7 +676,6 @@ class LiquidButton extends HTMLElement {
     if (!this.animationFrameId) {
       this._lastTimestamp = null;
       this._lastFilterScale = null;
-      this._lastSpecularAngle = null;
       this._lastScale = undefined;
       this._lastShadow = undefined;
       this.animationFrameId = requestAnimationFrame(
@@ -864,10 +885,11 @@ class LiquidButton extends HTMLElement {
     radius,
     bezelWidth,
     specularAngle = Math.PI / 3,
+    pixelScale = 1,
   ) {
     const imageData = new ImageData(objectWidth, objectHeight);
     const specularVector = [Math.cos(specularAngle), Math.sin(specularAngle)];
-    const specularThickness = 1.5;
+    const specularThickness = Math.max(1, 1.5 * pixelScale);
     const radiusSquared = radius * radius;
     const radiusPlusOneSquared = (radius + 1) * (radius + 1);
     const radiusMinusSpecularSquared = Math.max(

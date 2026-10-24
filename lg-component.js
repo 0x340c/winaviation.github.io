@@ -9,7 +9,6 @@ glassTemplate.innerHTML = `
           }
           .glass-element {
               position: relative;
-              will-change: transform;
               overflow: hidden;
               transform-origin: 50% 50%;
               backface-visibility: hidden;
@@ -64,7 +63,7 @@ glassTemplate.innerHTML = `
         <!-- invisible svg, its filter is referenced by backdrop-filter url() on .glass-inner -->
         <svg class="glass-filter-svg" id="glassFilterSvg">
             <defs>
-                <filter id="liquidGlassFilter" x="-15%" y="-15%" width="130%" height="130%" color-interpolation-filters="sRGB">
+                <filter id="liquidGlassFilter" x="0" y="0" width="100%" height="100%" color-interpolation-filters="sRGB">
                     <feGaussianBlur id="filterBlur" in="SourceGraphic" stdDeviation="0.5" result="blurred"/>
                     <feImage id="displacementImage" href="" x="0" y="0" width="200" height="80" result="displacement_map" preserveAspectRatio="none"/>
                     <feDisplacementMap id="displacementMap" in="blurred" in2="displacement_map" scale="50" xChannelSelector="R" yChannelSelector="G" result="displaced"/>
@@ -380,9 +379,19 @@ class LiquidGlass extends HTMLElement {
 
   // runs the full refraction pipeline and pushes maps into the svg filter
   updateFilter() {
+    const profileStart = performance.now();
     const surfaceFn = SurfaceEquations[this.CONFIG.surfaceType];
+    const mapScale = Math.min(
+      1,
+      512 / Math.max(this.CONFIG.objectWidth, this.CONFIG.objectHeight),
+    );
+    const mapWidth = Math.max(1, Math.round(this.CONFIG.objectWidth * mapScale));
+    const mapHeight = Math.max(1, Math.round(this.CONFIG.objectHeight * mapScale));
+    const mapRadius = this.CONFIG.radius * mapScale;
+    const mapBezelWidth = this.CONFIG.bezelWidth * mapScale;
 
     // compute 1d refraction profile along the bezel cross-section
+    const displacement1DStart = performance.now();
     const precomputed = this.calculateDisplacementMap1D(
       this.CONFIG.glassThickness,
       this.CONFIG.bezelWidth,
@@ -390,28 +399,37 @@ class LiquidGlass extends HTMLElement {
       this.CONFIG.refractiveIndex,
     );
     this.CONFIG.maximumDisplacement = Math.max(...precomputed.map(Math.abs));
+    const displacement1DTime = performance.now() - displacement1DStart;
 
     // expand 1d profile into full 2d imagedata for feDisplacementMap
+    const displacement2DStart = performance.now();
     const displacementData = this.calculateDisplacementMap2D(
-      this.CONFIG.objectWidth,
-      this.CONFIG.objectHeight,
-      this.CONFIG.objectWidth,
-      this.CONFIG.objectHeight,
-      this.CONFIG.radius,
-      this.CONFIG.bezelWidth,
+      mapWidth,
+      mapHeight,
+      mapWidth,
+      mapHeight,
+      mapRadius,
+      mapBezelWidth,
       this.CONFIG.maximumDisplacement || 1,
       precomputed,
     );
+    const displacement2DTime = performance.now() - displacement2DStart;
 
     // generate the rim specular highlight
+    const specularStart = performance.now();
     const specularData = this.calculateSpecularHighlight(
-      this.CONFIG.objectWidth,
-      this.CONFIG.objectHeight,
-      this.CONFIG.radius,
-      this.CONFIG.bezelWidth,
+      mapWidth,
+      mapHeight,
+      mapRadius,
+      mapBezelWidth,
+      Math.PI / 3,
+      mapScale,
     );
+    const specularTime = performance.now() - specularStart;
+    const encodeStart = performance.now();
     const displacementUrl = this.imageDataToDataURL(displacementData);
     const specularUrl = this.imageDataToDataURL(specularData);
+    const encodeTime = performance.now() - encodeStart;
 
     // push both maps into the svg filter as data urls
     this.shadowRoot
@@ -432,6 +450,17 @@ class LiquidGlass extends HTMLElement {
     this.shadowRoot
       .getElementById("filterBlur")
       .setAttribute("stdDeviation", this.CONFIG.blur);
+
+    console.log("[liquid-glass profile]", {
+      element: this.id || "(no id)",
+      elementSize: `${this.CONFIG.objectWidth}x${this.CONFIG.objectHeight}`,
+      mapSize: `${mapWidth}x${mapHeight}`,
+      displacement1D: `${displacement1DTime.toFixed(2)}ms`,
+      displacement2D: `${displacement2DTime.toFixed(2)}ms`,
+      specular: `${specularTime.toFixed(2)}ms`,
+      pngEncode: `${encodeTime.toFixed(2)}ms`,
+      total: `${(performance.now() - profileStart).toFixed(2)}ms`,
+    });
   }
 
   // snells law refraction along a 1d cross-section of the glass surface
@@ -593,10 +622,11 @@ class LiquidGlass extends HTMLElement {
     radius,
     bezelWidth,
     specularAngle = Math.PI / 3,
+    pixelScale = 1,
   ) {
     const imageData = new ImageData(objectWidth, objectHeight);
     const specularVector = [Math.cos(specularAngle), Math.sin(specularAngle)];
-    const specularThickness = 1.5;
+    const specularThickness = Math.max(1, 1.5 * pixelScale);
     const radiusSquared = radius * radius;
     const radiusPlusOneSquared = (radius + 1) * (radius + 1);
     const radiusMinusSpecularSquared = Math.max(
